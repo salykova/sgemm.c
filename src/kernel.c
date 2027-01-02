@@ -1,684 +1,603 @@
 #include "kernel.h"
+#include <stddef.h>
+#include <stdint.h>
 
-static int8_t mask[32]
+static const int8_t mask[32]
     __attribute__((aligned(64))) = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
                                     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0};
 
-inline void fma_loop_00(float* blockA_packed,
-                        float* blockB_packed,
-                        __m256* C_accum_00,
-                        __m256* C_accum_01,
-                        __m256* a0_packFloat8,
-                        __m256* a1_packFloat8,
-                        __m256* b_packFloat8,
-                        int kc) {
+static inline __m256i build_mask_lo(int mr) {
+    return _mm256_cvtepi8_epi32(_mm_loadu_si64(&mask[16 - mr]));
+}
 
-    for (int p = 0; p < kc; p++) {
-        *a0_packFloat8 = _mm256_loadu_ps(blockA_packed);
-        *a1_packFloat8 = _mm256_loadu_ps(blockA_packed + 8);
+static inline __m256i build_mask_hi(int mr) {
+    return _mm256_cvtepi8_epi32(_mm_loadu_si64(&mask[24 - mr]));
+}
 
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed);
-        *C_accum_00 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_00);
-        *C_accum_01 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_01);
+#define FMA_16X6_STEP(A, B, OA, OB)                  \
+    do {                                             \
+        __m256 a0 = _mm256_loadu_ps((A) + (OA));     \
+        __m256 a1 = _mm256_loadu_ps((A) + (OA) + 8); \
+        __m256 b = _mm256_broadcast_ss((B) + (OB));  \
+        r00 = _mm256_fmadd_ps(a0, b, r00);           \
+        r01 = _mm256_fmadd_ps(a1, b, r01);           \
+        b = _mm256_broadcast_ss((B) + (OB) + 1);     \
+        r10 = _mm256_fmadd_ps(a0, b, r10);           \
+        r11 = _mm256_fmadd_ps(a1, b, r11);           \
+        b = _mm256_broadcast_ss((B) + (OB) + 2);     \
+        r20 = _mm256_fmadd_ps(a0, b, r20);           \
+        r21 = _mm256_fmadd_ps(a1, b, r21);           \
+        b = _mm256_broadcast_ss((B) + (OB) + 3);     \
+        r30 = _mm256_fmadd_ps(a0, b, r30);           \
+        r31 = _mm256_fmadd_ps(a1, b, r31);           \
+        b = _mm256_broadcast_ss((B) + (OB) + 4);     \
+        r40 = _mm256_fmadd_ps(a0, b, r40);           \
+        r41 = _mm256_fmadd_ps(a1, b, r41);           \
+        b = _mm256_broadcast_ss((B) + (OB) + 5);     \
+        r50 = _mm256_fmadd_ps(a0, b, r50);           \
+        r51 = _mm256_fmadd_ps(a1, b, r51);           \
+    } while (0)
 
-        blockA_packed += 16;
-        blockB_packed += 6;
+static inline void fma_loop_16x6(const float* restrict A,
+                                 const float* restrict B,
+                                 __m256* c00,
+                                 __m256* c01,
+                                 __m256* c10,
+                                 __m256* c11,
+                                 __m256* c20,
+                                 __m256* c21,
+                                 __m256* c30,
+                                 __m256* c31,
+                                 __m256* c40,
+                                 __m256* c41,
+                                 __m256* c50,
+                                 __m256* c51,
+                                 int kc) {
+    __m256 r00 = *c00, r01 = *c01, r10 = *c10, r11 = *c11, r20 = *c20, r21 = *c21;
+    __m256 r30 = *c30, r31 = *c31, r40 = *c40, r41 = *c41, r50 = *c50, r51 = *c51;
+    int p = 0;
+    for (; p + 2 <= kc; p += 2) {
+        FMA_16X6_STEP(A, B, 0, 0);
+        FMA_16X6_STEP(A, B, 16, 6);
+        A += 32;
+        B += 12;
     }
-}
-
-inline void fma_loop_01(float* blockA_packed,
-                        float* blockB_packed,
-                        __m256* C_accum_00,
-                        __m256* C_accum_01,
-                        __m256* C_accum_10,
-                        __m256* C_accum_11,
-                        __m256* a0_packFloat8,
-                        __m256* a1_packFloat8,
-                        __m256* b_packFloat8,
-                        int kc) {
-
-    for (int p = 0; p < kc; p++) {
-        *a0_packFloat8 = _mm256_loadu_ps(blockA_packed);
-        *a1_packFloat8 = _mm256_loadu_ps(blockA_packed + 8);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed);
-        *C_accum_00 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_00);
-        *C_accum_01 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_01);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 1);
-        *C_accum_10 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_10);
-        *C_accum_11 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_11);
-
-        blockA_packed += 16;
-        blockB_packed += 6;
+    for (; p < kc; p++) {
+        FMA_16X6_STEP(A, B, 0, 0);
+        A += 16;
+        B += 6;
     }
+    *c00 = r00;
+    *c01 = r01;
+    *c10 = r10;
+    *c11 = r11;
+    *c20 = r20;
+    *c21 = r21;
+    *c30 = r30;
+    *c31 = r31;
+    *c40 = r40;
+    *c41 = r41;
+    *c50 = r50;
+    *c51 = r51;
 }
 
-inline void fma_loop_02(float* blockA_packed,
-                        float* blockB_packed,
-                        __m256* C_accum_00,
-                        __m256* C_accum_01,
-                        __m256* C_accum_10,
-                        __m256* C_accum_11,
-                        __m256* C_accum_20,
-                        __m256* C_accum_21,
-                        __m256* a0_packFloat8,
-                        __m256* a1_packFloat8,
-                        __m256* b_packFloat8,
-                        int kc) {
-
+static inline void fma_loop_16x5(const float* restrict A,
+                                 const float* restrict B,
+                                 __m256* c00,
+                                 __m256* c01,
+                                 __m256* c10,
+                                 __m256* c11,
+                                 __m256* c20,
+                                 __m256* c21,
+                                 __m256* c30,
+                                 __m256* c31,
+                                 __m256* c40,
+                                 __m256* c41,
+                                 int kc) {
+    __m256 r00 = *c00, r01 = *c01, r10 = *c10, r11 = *c11, r20 = *c20, r21 = *c21;
+    __m256 r30 = *c30, r31 = *c31, r40 = *c40, r41 = *c41;
     for (int p = 0; p < kc; p++) {
-        *a0_packFloat8 = _mm256_loadu_ps(blockA_packed);
-        *a1_packFloat8 = _mm256_loadu_ps(blockA_packed + 8);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed);
-        *C_accum_00 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_00);
-        *C_accum_01 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_01);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 1);
-        *C_accum_10 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_10);
-        *C_accum_11 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_11);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 2);
-        *C_accum_20 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_20);
-        *C_accum_21 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_21);
-
-        blockA_packed += 16;
-        blockB_packed += 6;
+        __m256 a0 = _mm256_loadu_ps(A);
+        __m256 a1 = _mm256_loadu_ps(A + 8);
+        __m256 b = _mm256_broadcast_ss(B);
+        r00 = _mm256_fmadd_ps(a0, b, r00);
+        r01 = _mm256_fmadd_ps(a1, b, r01);
+        b = _mm256_broadcast_ss(B + 1);
+        r10 = _mm256_fmadd_ps(a0, b, r10);
+        r11 = _mm256_fmadd_ps(a1, b, r11);
+        b = _mm256_broadcast_ss(B + 2);
+        r20 = _mm256_fmadd_ps(a0, b, r20);
+        r21 = _mm256_fmadd_ps(a1, b, r21);
+        b = _mm256_broadcast_ss(B + 3);
+        r30 = _mm256_fmadd_ps(a0, b, r30);
+        r31 = _mm256_fmadd_ps(a1, b, r31);
+        b = _mm256_broadcast_ss(B + 4);
+        r40 = _mm256_fmadd_ps(a0, b, r40);
+        r41 = _mm256_fmadd_ps(a1, b, r41);
+        A += 16;
+        B += 6;
     }
+    *c00 = r00;
+    *c01 = r01;
+    *c10 = r10;
+    *c11 = r11;
+    *c20 = r20;
+    *c21 = r21;
+    *c30 = r30;
+    *c31 = r31;
+    *c40 = r40;
+    *c41 = r41;
 }
 
-inline void fma_loop_03(float* blockA_packed,
-                        float* blockB_packed,
-                        __m256* C_accum_00,
-                        __m256* C_accum_01,
-                        __m256* C_accum_10,
-                        __m256* C_accum_11,
-                        __m256* C_accum_20,
-                        __m256* C_accum_21,
-                        __m256* C_accum_30,
-                        __m256* C_accum_31,
-                        __m256* a0_packFloat8,
-                        __m256* a1_packFloat8,
-                        __m256* b_packFloat8,
-                        int kc) {
-
+static inline void fma_loop_16x4(const float* restrict A,
+                                 const float* restrict B,
+                                 __m256* c00,
+                                 __m256* c01,
+                                 __m256* c10,
+                                 __m256* c11,
+                                 __m256* c20,
+                                 __m256* c21,
+                                 __m256* c30,
+                                 __m256* c31,
+                                 int kc) {
+    __m256 r00 = *c00, r01 = *c01, r10 = *c10, r11 = *c11;
+    __m256 r20 = *c20, r21 = *c21, r30 = *c30, r31 = *c31;
     for (int p = 0; p < kc; p++) {
-        *a0_packFloat8 = _mm256_loadu_ps(blockA_packed);
-        *a1_packFloat8 = _mm256_loadu_ps(blockA_packed + 8);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed);
-        *C_accum_00 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_00);
-        *C_accum_01 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_01);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 1);
-        *C_accum_10 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_10);
-        *C_accum_11 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_11);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 2);
-        *C_accum_20 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_20);
-        *C_accum_21 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_21);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 3);
-        *C_accum_30 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_30);
-        *C_accum_31 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_31);
-
-        blockA_packed += 16;
-        blockB_packed += 6;
+        __m256 a0 = _mm256_loadu_ps(A);
+        __m256 a1 = _mm256_loadu_ps(A + 8);
+        __m256 b = _mm256_broadcast_ss(B);
+        r00 = _mm256_fmadd_ps(a0, b, r00);
+        r01 = _mm256_fmadd_ps(a1, b, r01);
+        b = _mm256_broadcast_ss(B + 1);
+        r10 = _mm256_fmadd_ps(a0, b, r10);
+        r11 = _mm256_fmadd_ps(a1, b, r11);
+        b = _mm256_broadcast_ss(B + 2);
+        r20 = _mm256_fmadd_ps(a0, b, r20);
+        r21 = _mm256_fmadd_ps(a1, b, r21);
+        b = _mm256_broadcast_ss(B + 3);
+        r30 = _mm256_fmadd_ps(a0, b, r30);
+        r31 = _mm256_fmadd_ps(a1, b, r31);
+        A += 16;
+        B += 6;
     }
+    *c00 = r00;
+    *c01 = r01;
+    *c10 = r10;
+    *c11 = r11;
+    *c20 = r20;
+    *c21 = r21;
+    *c30 = r30;
+    *c31 = r31;
 }
 
-inline void fma_loop_04(float* blockA_packed,
-                        float* blockB_packed,
-                        __m256* C_accum_00,
-                        __m256* C_accum_01,
-                        __m256* C_accum_10,
-                        __m256* C_accum_11,
-                        __m256* C_accum_20,
-                        __m256* C_accum_21,
-                        __m256* C_accum_30,
-                        __m256* C_accum_31,
-                        __m256* C_accum_40,
-                        __m256* C_accum_41,
-                        __m256* a0_packFloat8,
-                        __m256* a1_packFloat8,
-                        __m256* b_packFloat8,
-                        int kc) {
-
+static inline void fma_loop_16x3(const float* restrict A,
+                                 const float* restrict B,
+                                 __m256* c00,
+                                 __m256* c01,
+                                 __m256* c10,
+                                 __m256* c11,
+                                 __m256* c20,
+                                 __m256* c21,
+                                 int kc) {
+    __m256 r00 = *c00, r01 = *c01, r10 = *c10, r11 = *c11, r20 = *c20, r21 = *c21;
     for (int p = 0; p < kc; p++) {
-        *a0_packFloat8 = _mm256_loadu_ps(blockA_packed);
-        *a1_packFloat8 = _mm256_loadu_ps(blockA_packed + 8);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed);
-        *C_accum_00 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_00);
-        *C_accum_01 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_01);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 1);
-        *C_accum_10 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_10);
-        *C_accum_11 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_11);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 2);
-        *C_accum_20 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_20);
-        *C_accum_21 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_21);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 3);
-        *C_accum_30 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_30);
-        *C_accum_31 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_31);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 4);
-        *C_accum_40 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_40);
-        *C_accum_41 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_41);
-
-        blockA_packed += 16;
-        blockB_packed += 6;
+        __m256 a0 = _mm256_loadu_ps(A);
+        __m256 a1 = _mm256_loadu_ps(A + 8);
+        __m256 b = _mm256_broadcast_ss(B);
+        r00 = _mm256_fmadd_ps(a0, b, r00);
+        r01 = _mm256_fmadd_ps(a1, b, r01);
+        b = _mm256_broadcast_ss(B + 1);
+        r10 = _mm256_fmadd_ps(a0, b, r10);
+        r11 = _mm256_fmadd_ps(a1, b, r11);
+        b = _mm256_broadcast_ss(B + 2);
+        r20 = _mm256_fmadd_ps(a0, b, r20);
+        r21 = _mm256_fmadd_ps(a1, b, r21);
+        A += 16;
+        B += 6;
     }
+    *c00 = r00;
+    *c01 = r01;
+    *c10 = r10;
+    *c11 = r11;
+    *c20 = r20;
+    *c21 = r21;
 }
 
-inline void fma_loop_05(float* blockA_packed,
-                        float* blockB_packed,
-                        __m256* C_accum_00,
-                        __m256* C_accum_01,
-                        __m256* C_accum_10,
-                        __m256* C_accum_11,
-                        __m256* C_accum_20,
-                        __m256* C_accum_21,
-                        __m256* C_accum_30,
-                        __m256* C_accum_31,
-                        __m256* C_accum_40,
-                        __m256* C_accum_41,
-                        __m256* C_accum_50,
-                        __m256* C_accum_51,
-                        __m256* a0_packFloat8,
-                        __m256* a1_packFloat8,
-                        __m256* b_packFloat8,
-                        int kc) {
-
+static inline void fma_loop_16x2(const float* restrict A,
+                                 const float* restrict B,
+                                 __m256* c00,
+                                 __m256* c01,
+                                 __m256* c10,
+                                 __m256* c11,
+                                 int kc) {
+    __m256 r00 = *c00, r01 = *c01, r10 = *c10, r11 = *c11;
     for (int p = 0; p < kc; p++) {
-        *a0_packFloat8 = _mm256_loadu_ps(blockA_packed);
-        *a1_packFloat8 = _mm256_loadu_ps(blockA_packed + 8);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed);
-        *C_accum_00 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_00);
-        *C_accum_01 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_01);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 1);
-        *C_accum_10 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_10);
-        *C_accum_11 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_11);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 2);
-        *C_accum_20 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_20);
-        *C_accum_21 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_21);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 3);
-        *C_accum_30 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_30);
-        *C_accum_31 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_31);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 4);
-        *C_accum_40 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_40);
-        *C_accum_41 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_41);
-
-        *b_packFloat8 = _mm256_broadcast_ss(blockB_packed + 5);
-        *C_accum_50 = _mm256_fmadd_ps(*a0_packFloat8, *b_packFloat8, *C_accum_50);
-        *C_accum_51 = _mm256_fmadd_ps(*a1_packFloat8, *b_packFloat8, *C_accum_51);
-
-        blockA_packed += 16;
-        blockB_packed += 6;
+        __m256 a0 = _mm256_loadu_ps(A);
+        __m256 a1 = _mm256_loadu_ps(A + 8);
+        __m256 b = _mm256_broadcast_ss(B);
+        r00 = _mm256_fmadd_ps(a0, b, r00);
+        r01 = _mm256_fmadd_ps(a1, b, r01);
+        b = _mm256_broadcast_ss(B + 1);
+        r10 = _mm256_fmadd_ps(a0, b, r10);
+        r11 = _mm256_fmadd_ps(a1, b, r11);
+        A += 16;
+        B += 6;
     }
+    *c00 = r00;
+    *c01 = r01;
+    *c10 = r10;
+    *c11 = r11;
 }
 
-inline static void build_masks(__m256i* packed_mask_0, __m256i* packed_mask_1, int mr) {
-    *packed_mask_0 = _mm256_cvtepi8_epi32(_mm_loadu_si64(&mask[16 - mr]));
-    *packed_mask_1 = _mm256_cvtepi8_epi32(_mm_loadu_si64(&mask[16 - mr + 8]));
+static inline void
+fma_loop_16x1(const float* restrict A, const float* restrict B, __m256* c00, __m256* c01, int kc) {
+    __m256 r00 = *c00, r01 = *c01;
+    for (int p = 0; p < kc; p++) {
+        __m256 a0 = _mm256_loadu_ps(A);
+        __m256 a1 = _mm256_loadu_ps(A + 8);
+        __m256 b = _mm256_broadcast_ss(B);
+        r00 = _mm256_fmadd_ps(a0, b, r00);
+        r01 = _mm256_fmadd_ps(a1, b, r01);
+        A += 16;
+        B += 6;
+    }
+    *c00 = r00;
+    *c01 = r01;
 }
 
-inline void maskload_accum_00(float* C,
-                              __m256* C_accum_00,
-                              __m256* C_accum_01,
-                              __m256i packed_mask_0,
-                              __m256i packed_mask_1,
-                              int M) {
-    *C_accum_00 = _mm256_maskload_ps(C, packed_mask_0);
-    *C_accum_01 = _mm256_maskload_ps(&C[8], packed_mask_1);
+// Dedicated 8-row path for mr <= 8: skips the dead upper 8 rows and uses unmasked ops when mr == 8.
+static inline void kernel_8xnr(const float* restrict A,
+                               const float* restrict B,
+                               float* restrict C,
+                               int mr,
+                               int nr,
+                               int kc,
+                               int M,
+                               int load_c) {
+    const size_t ldc = (size_t)M;
+    const int full8 = (mr == 8);
+    __m256i m0 = full8 ? _mm256_setzero_si256() : build_mask_lo(mr);
+
+#define LOAD8(col)                                                                              \
+    (load_c ?                                                                                   \
+         (full8 ? _mm256_loadu_ps(C + (col) * ldc) : _mm256_maskload_ps(C + (col) * ldc, m0)) : \
+         _mm256_setzero_ps())
+#define STORE8(col, v)                                     \
+    do {                                                   \
+        if (full8)                                         \
+            _mm256_storeu_ps(C + (col) * ldc, (v));        \
+        else                                               \
+            _mm256_maskstore_ps(C + (col) * ldc, m0, (v)); \
+    } while (0)
+
+    switch (nr) {
+    case 6 : {
+        __m256 c0 = LOAD8(0), c1 = LOAD8(1), c2 = LOAD8(2);
+        __m256 c3 = LOAD8(3), c4 = LOAD8(4), c5 = LOAD8(5);
+        int p = 0;
+        for (; p + 2 <= kc; p += 2) {
+            __m256 a0 = _mm256_loadu_ps(A);
+            __m256 a1 = _mm256_loadu_ps(A + 16);
+            c0 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 0), c0);
+            c1 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 1), c1);
+            c2 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 2), c2);
+            c3 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 3), c3);
+            c4 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 4), c4);
+            c5 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 5), c5);
+            c0 = _mm256_fmadd_ps(a1, _mm256_broadcast_ss(B + 6), c0);
+            c1 = _mm256_fmadd_ps(a1, _mm256_broadcast_ss(B + 7), c1);
+            c2 = _mm256_fmadd_ps(a1, _mm256_broadcast_ss(B + 8), c2);
+            c3 = _mm256_fmadd_ps(a1, _mm256_broadcast_ss(B + 9), c3);
+            c4 = _mm256_fmadd_ps(a1, _mm256_broadcast_ss(B + 10), c4);
+            c5 = _mm256_fmadd_ps(a1, _mm256_broadcast_ss(B + 11), c5);
+            A += 32;
+            B += 12;
+        }
+        for (; p < kc; p++) {
+            __m256 a0 = _mm256_loadu_ps(A);
+            c0 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 0), c0);
+            c1 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 1), c1);
+            c2 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 2), c2);
+            c3 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 3), c3);
+            c4 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 4), c4);
+            c5 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 5), c5);
+            A += 16;
+            B += 6;
+        }
+        STORE8(0, c0);
+        STORE8(1, c1);
+        STORE8(2, c2);
+        STORE8(3, c3);
+        STORE8(4, c4);
+        STORE8(5, c5);
+        break;
+    }
+    case 5 : {
+        __m256 c0 = LOAD8(0), c1 = LOAD8(1), c2 = LOAD8(2), c3 = LOAD8(3), c4 = LOAD8(4);
+        for (int p = 0; p < kc; p++) {
+            __m256 a0 = _mm256_loadu_ps(A);
+            c0 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 0), c0);
+            c1 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 1), c1);
+            c2 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 2), c2);
+            c3 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 3), c3);
+            c4 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 4), c4);
+            A += 16;
+            B += 6;
+        }
+        STORE8(0, c0);
+        STORE8(1, c1);
+        STORE8(2, c2);
+        STORE8(3, c3);
+        STORE8(4, c4);
+        break;
+    }
+    case 4 : {
+        __m256 c0 = LOAD8(0), c1 = LOAD8(1), c2 = LOAD8(2), c3 = LOAD8(3);
+        for (int p = 0; p < kc; p++) {
+            __m256 a0 = _mm256_loadu_ps(A);
+            c0 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 0), c0);
+            c1 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 1), c1);
+            c2 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 2), c2);
+            c3 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 3), c3);
+            A += 16;
+            B += 6;
+        }
+        STORE8(0, c0);
+        STORE8(1, c1);
+        STORE8(2, c2);
+        STORE8(3, c3);
+        break;
+    }
+    case 3 : {
+        __m256 c0 = LOAD8(0), c1 = LOAD8(1), c2 = LOAD8(2);
+        for (int p = 0; p < kc; p++) {
+            __m256 a0 = _mm256_loadu_ps(A);
+            c0 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 0), c0);
+            c1 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 1), c1);
+            c2 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 2), c2);
+            A += 16;
+            B += 6;
+        }
+        STORE8(0, c0);
+        STORE8(1, c1);
+        STORE8(2, c2);
+        break;
+    }
+    case 2 : {
+        __m256 c0 = LOAD8(0), c1 = LOAD8(1);
+        for (int p = 0; p < kc; p++) {
+            __m256 a0 = _mm256_loadu_ps(A);
+            c0 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 0), c0);
+            c1 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 1), c1);
+            A += 16;
+            B += 6;
+        }
+        STORE8(0, c0);
+        STORE8(1, c1);
+        break;
+    }
+    case 1 : {
+        __m256 c0 = LOAD8(0);
+        for (int p = 0; p < kc; p++) {
+            __m256 a0 = _mm256_loadu_ps(A);
+            c0 = _mm256_fmadd_ps(a0, _mm256_broadcast_ss(B + 0), c0);
+            A += 16;
+            B += 6;
+        }
+        STORE8(0, c0);
+        break;
+    }
+    }
+#undef LOAD8
+#undef STORE8
 }
 
-inline void maskload_accum_01(float* C,
-                              __m256* C_accum_00,
-                              __m256* C_accum_01,
-                              __m256* C_accum_10,
-                              __m256* C_accum_11,
-                              __m256i packed_mask_0,
-                              __m256i packed_mask_1,
-                              int M) {
-    *C_accum_00 = _mm256_maskload_ps(C, packed_mask_0);
-    *C_accum_01 = _mm256_maskload_ps(&C[8], packed_mask_1);
-    *C_accum_10 = _mm256_maskload_ps(&C[M], packed_mask_0);
-    *C_accum_11 = _mm256_maskload_ps(&C[M + 8], packed_mask_1);
+// Partial-tile path for mr in 9..16: rows 0..7 are always unmasked, and the upper mask is rebuilt
+// after the FMA loop so no YMM register is pinned across fma_loop_16x6.
+static inline void kernel_hi_edge(const float* restrict A,
+                                  const float* restrict B,
+                                  float* restrict C,
+                                  int mr,
+                                  int nr,
+                                  int kc,
+                                  int M,
+                                  int load_c) {
+    const size_t ldc = (size_t)M;
+    const int full16 = (mr == 16);
+    __m256i m1_ld = (!full16 && load_c) ? build_mask_hi(mr) : _mm256_setzero_si256();
+
+#define LD_LO(col) (load_c ? _mm256_loadu_ps(C + (col) * ldc) : _mm256_setzero_ps())
+#define LD_HI(col)                                                        \
+    (load_c ? (full16 ? _mm256_loadu_ps(C + (col) * ldc + 8) :            \
+                        _mm256_maskload_ps(C + (col) * ldc + 8, m1_ld)) : \
+              _mm256_setzero_ps())
+#define ST_LO(col, v) _mm256_storeu_ps(C + (col) * ldc, (v))
+#define ST_HI(col, v)                                             \
+    do {                                                          \
+        if (full16)                                               \
+            _mm256_storeu_ps(C + (col) * ldc + 8, (v));           \
+        else                                                      \
+            _mm256_maskstore_ps(C + (col) * ldc + 8, m1_st, (v)); \
+    } while (0)
+
+    switch (nr) {
+    case 1 : {
+        __m256 c00 = LD_LO(0), c01 = LD_HI(0);
+        fma_loop_16x1(A, B, &c00, &c01, kc);
+        __m256i m1_st = full16 ? _mm256_setzero_si256() : build_mask_hi(mr);
+        ST_LO(0, c00);
+        ST_HI(0, c01);
+        break;
+    }
+    case 2 : {
+        __m256 c00 = LD_LO(0), c01 = LD_HI(0), c10 = LD_LO(1), c11 = LD_HI(1);
+        fma_loop_16x2(A, B, &c00, &c01, &c10, &c11, kc);
+        __m256i m1_st = full16 ? _mm256_setzero_si256() : build_mask_hi(mr);
+        ST_LO(0, c00);
+        ST_HI(0, c01);
+        ST_LO(1, c10);
+        ST_HI(1, c11);
+        break;
+    }
+    case 3 : {
+        __m256 c00 = LD_LO(0), c01 = LD_HI(0), c10 = LD_LO(1), c11 = LD_HI(1);
+        __m256 c20 = LD_LO(2), c21 = LD_HI(2);
+        fma_loop_16x3(A, B, &c00, &c01, &c10, &c11, &c20, &c21, kc);
+        __m256i m1_st = full16 ? _mm256_setzero_si256() : build_mask_hi(mr);
+        ST_LO(0, c00);
+        ST_HI(0, c01);
+        ST_LO(1, c10);
+        ST_HI(1, c11);
+        ST_LO(2, c20);
+        ST_HI(2, c21);
+        break;
+    }
+    case 4 : {
+        __m256 c00 = LD_LO(0), c01 = LD_HI(0), c10 = LD_LO(1), c11 = LD_HI(1);
+        __m256 c20 = LD_LO(2), c21 = LD_HI(2), c30 = LD_LO(3), c31 = LD_HI(3);
+        fma_loop_16x4(A, B, &c00, &c01, &c10, &c11, &c20, &c21, &c30, &c31, kc);
+        __m256i m1_st = full16 ? _mm256_setzero_si256() : build_mask_hi(mr);
+        ST_LO(0, c00);
+        ST_HI(0, c01);
+        ST_LO(1, c10);
+        ST_HI(1, c11);
+        ST_LO(2, c20);
+        ST_HI(2, c21);
+        ST_LO(3, c30);
+        ST_HI(3, c31);
+        break;
+    }
+    case 5 : {
+        __m256 c00 = LD_LO(0), c01 = LD_HI(0), c10 = LD_LO(1), c11 = LD_HI(1);
+        __m256 c20 = LD_LO(2), c21 = LD_HI(2), c30 = LD_LO(3), c31 = LD_HI(3);
+        __m256 c40 = LD_LO(4), c41 = LD_HI(4);
+        fma_loop_16x5(A, B, &c00, &c01, &c10, &c11, &c20, &c21, &c30, &c31, &c40, &c41, kc);
+        __m256i m1_st = full16 ? _mm256_setzero_si256() : build_mask_hi(mr);
+        ST_LO(0, c00);
+        ST_HI(0, c01);
+        ST_LO(1, c10);
+        ST_HI(1, c11);
+        ST_LO(2, c20);
+        ST_HI(2, c21);
+        ST_LO(3, c30);
+        ST_HI(3, c31);
+        ST_LO(4, c40);
+        ST_HI(4, c41);
+        break;
+    }
+    case 6 : {
+        __m256 c00 = LD_LO(0), c01 = LD_HI(0), c10 = LD_LO(1), c11 = LD_HI(1);
+        __m256 c20 = LD_LO(2), c21 = LD_HI(2), c30 = LD_LO(3), c31 = LD_HI(3);
+        __m256 c40 = LD_LO(4), c41 = LD_HI(4), c50 = LD_LO(5), c51 = LD_HI(5);
+        fma_loop_16x6(A,
+                      B,
+                      &c00,
+                      &c01,
+                      &c10,
+                      &c11,
+                      &c20,
+                      &c21,
+                      &c30,
+                      &c31,
+                      &c40,
+                      &c41,
+                      &c50,
+                      &c51,
+                      kc);
+        __m256i m1_st = build_mask_hi(mr);
+        ST_LO(0, c00);
+        _mm256_maskstore_ps(C + 8, m1_st, c01);
+        ST_LO(1, c10);
+        _mm256_maskstore_ps(C + ldc + 8, m1_st, c11);
+        ST_LO(2, c20);
+        _mm256_maskstore_ps(C + 2 * ldc + 8, m1_st, c21);
+        ST_LO(3, c30);
+        _mm256_maskstore_ps(C + 3 * ldc + 8, m1_st, c31);
+        ST_LO(4, c40);
+        _mm256_maskstore_ps(C + 4 * ldc + 8, m1_st, c41);
+        ST_LO(5, c50);
+        _mm256_maskstore_ps(C + 5 * ldc + 8, m1_st, c51);
+        break;
+    }
+    }
+#undef LD_LO
+#undef LD_HI
+#undef ST_LO
+#undef ST_HI
 }
 
-inline void maskload_accum_02(float* C,
-                              __m256* C_accum_00,
-                              __m256* C_accum_01,
-                              __m256* C_accum_10,
-                              __m256* C_accum_11,
-                              __m256* C_accum_20,
-                              __m256* C_accum_21,
-                              __m256i packed_mask_0,
-                              __m256i packed_mask_1,
-                              int M) {
-    *C_accum_00 = _mm256_maskload_ps(C, packed_mask_0);
-    *C_accum_01 = _mm256_maskload_ps(&C[8], packed_mask_1);
-    *C_accum_10 = _mm256_maskload_ps(&C[M], packed_mask_0);
-    *C_accum_11 = _mm256_maskload_ps(&C[M + 8], packed_mask_1);
-    *C_accum_20 = _mm256_maskload_ps(&C[2 * M], packed_mask_0);
-    *C_accum_21 = _mm256_maskload_ps(&C[2 * M + 8], packed_mask_1);
-}
-
-inline void maskload_accum_03(float* C,
-                              __m256* C_accum_00,
-                              __m256* C_accum_01,
-                              __m256* C_accum_10,
-                              __m256* C_accum_11,
-                              __m256* C_accum_20,
-                              __m256* C_accum_21,
-                              __m256* C_accum_30,
-                              __m256* C_accum_31,
-                              __m256i packed_mask_0,
-                              __m256i packed_mask_1,
-                              int M) {
-    *C_accum_00 = _mm256_maskload_ps(C, packed_mask_0);
-    *C_accum_01 = _mm256_maskload_ps(&C[8], packed_mask_1);
-    *C_accum_10 = _mm256_maskload_ps(&C[M], packed_mask_0);
-    *C_accum_11 = _mm256_maskload_ps(&C[M + 8], packed_mask_1);
-    *C_accum_20 = _mm256_maskload_ps(&C[2 * M], packed_mask_0);
-    *C_accum_21 = _mm256_maskload_ps(&C[2 * M + 8], packed_mask_1);
-    *C_accum_30 = _mm256_maskload_ps(&C[3 * M], packed_mask_0);
-    *C_accum_31 = _mm256_maskload_ps(&C[3 * M + 8], packed_mask_1);
-}
-
-inline void maskload_accum_04(float* C,
-                              __m256* C_accum_00,
-                              __m256* C_accum_01,
-                              __m256* C_accum_10,
-                              __m256* C_accum_11,
-                              __m256* C_accum_20,
-                              __m256* C_accum_21,
-                              __m256* C_accum_30,
-                              __m256* C_accum_31,
-                              __m256* C_accum_40,
-                              __m256* C_accum_41,
-                              __m256i packed_mask_0,
-                              __m256i packed_mask_1,
-                              int M) {
-    *C_accum_00 = _mm256_maskload_ps(C, packed_mask_0);
-    *C_accum_01 = _mm256_maskload_ps(&C[8], packed_mask_1);
-    *C_accum_10 = _mm256_maskload_ps(&C[M], packed_mask_0);
-    *C_accum_11 = _mm256_maskload_ps(&C[M + 8], packed_mask_1);
-    *C_accum_20 = _mm256_maskload_ps(&C[2 * M], packed_mask_0);
-    *C_accum_21 = _mm256_maskload_ps(&C[2 * M + 8], packed_mask_1);
-    *C_accum_30 = _mm256_maskload_ps(&C[3 * M], packed_mask_0);
-    *C_accum_31 = _mm256_maskload_ps(&C[3 * M + 8], packed_mask_1);
-    *C_accum_40 = _mm256_maskload_ps(&C[4 * M], packed_mask_0);
-    *C_accum_41 = _mm256_maskload_ps(&C[4 * M + 8], packed_mask_1);
-}
-
-inline void maskload_accum_05(float* C,
-                              __m256* C_accum_00,
-                              __m256* C_accum_01,
-                              __m256* C_accum_10,
-                              __m256* C_accum_11,
-                              __m256* C_accum_20,
-                              __m256* C_accum_21,
-                              __m256* C_accum_30,
-                              __m256* C_accum_31,
-                              __m256* C_accum_40,
-                              __m256* C_accum_41,
-                              __m256* C_accum_50,
-                              __m256* C_accum_51,
-                              __m256i packed_mask_0,
-                              __m256i packed_mask_1,
-                              int M) {
-    *C_accum_00 = _mm256_maskload_ps(C, packed_mask_0);
-    *C_accum_01 = _mm256_maskload_ps(&C[8], packed_mask_1);
-    *C_accum_10 = _mm256_maskload_ps(&C[M], packed_mask_0);
-    *C_accum_11 = _mm256_maskload_ps(&C[M + 8], packed_mask_1);
-    *C_accum_20 = _mm256_maskload_ps(&C[2 * M], packed_mask_0);
-    *C_accum_21 = _mm256_maskload_ps(&C[2 * M + 8], packed_mask_1);
-    *C_accum_30 = _mm256_maskload_ps(&C[3 * M], packed_mask_0);
-    *C_accum_31 = _mm256_maskload_ps(&C[3 * M + 8], packed_mask_1);
-    *C_accum_40 = _mm256_maskload_ps(&C[4 * M], packed_mask_0);
-    *C_accum_41 = _mm256_maskload_ps(&C[4 * M + 8], packed_mask_1);
-    *C_accum_50 = _mm256_maskload_ps(&C[5 * M], packed_mask_0);
-    *C_accum_51 = _mm256_maskload_ps(&C[5 * M + 8], packed_mask_1);
-}
-
-inline void load_accum_00(float* C, __m256* C_accum_00, __m256* C_accum_01, int M) {
-    *C_accum_00 = _mm256_loadu_ps(C);
-    *C_accum_01 = _mm256_loadu_ps(&C[8]);
-}
-
-inline void load_accum_01(float* C,
-                          __m256* C_accum_00,
-                          __m256* C_accum_01,
-                          __m256* C_accum_10,
-                          __m256* C_accum_11,
-                          int M) {
-    *C_accum_00 = _mm256_loadu_ps(C);
-    *C_accum_01 = _mm256_loadu_ps(&C[8]);
-    *C_accum_10 = _mm256_loadu_ps(&C[M]);
-    *C_accum_11 = _mm256_loadu_ps(&C[M + 8]);
-}
-
-inline void load_accum_02(float* C,
-                          __m256* C_accum_00,
-                          __m256* C_accum_01,
-                          __m256* C_accum_10,
-                          __m256* C_accum_11,
-                          __m256* C_accum_20,
-                          __m256* C_accum_21,
-                          int M) {
-    *C_accum_00 = _mm256_loadu_ps(C);
-    *C_accum_01 = _mm256_loadu_ps(&C[8]);
-    *C_accum_10 = _mm256_loadu_ps(&C[M]);
-    *C_accum_11 = _mm256_loadu_ps(&C[M + 8]);
-    *C_accum_20 = _mm256_loadu_ps(&C[2 * M]);
-    *C_accum_21 = _mm256_loadu_ps(&C[2 * M + 8]);
-}
-
-inline void load_accum_03(float* C,
-                          __m256* C_accum_00,
-                          __m256* C_accum_01,
-                          __m256* C_accum_10,
-                          __m256* C_accum_11,
-                          __m256* C_accum_20,
-                          __m256* C_accum_21,
-                          __m256* C_accum_30,
-                          __m256* C_accum_31,
-                          int M) {
-    *C_accum_00 = _mm256_loadu_ps(C);
-    *C_accum_01 = _mm256_loadu_ps(&C[8]);
-    *C_accum_10 = _mm256_loadu_ps(&C[M]);
-    *C_accum_11 = _mm256_loadu_ps(&C[M + 8]);
-    *C_accum_20 = _mm256_loadu_ps(&C[2 * M]);
-    *C_accum_21 = _mm256_loadu_ps(&C[2 * M + 8]);
-    *C_accum_30 = _mm256_loadu_ps(&C[3 * M]);
-    *C_accum_31 = _mm256_loadu_ps(&C[3 * M + 8]);
-}
-
-inline void load_accum_04(float* C,
-                          __m256* C_accum_00,
-                          __m256* C_accum_01,
-                          __m256* C_accum_10,
-                          __m256* C_accum_11,
-                          __m256* C_accum_20,
-                          __m256* C_accum_21,
-                          __m256* C_accum_30,
-                          __m256* C_accum_31,
-                          __m256* C_accum_40,
-                          __m256* C_accum_41,
-                          int M) {
-    *C_accum_00 = _mm256_loadu_ps(C);
-    *C_accum_01 = _mm256_loadu_ps(&C[8]);
-    *C_accum_10 = _mm256_loadu_ps(&C[M]);
-    *C_accum_11 = _mm256_loadu_ps(&C[M + 8]);
-    *C_accum_20 = _mm256_loadu_ps(&C[2 * M]);
-    *C_accum_21 = _mm256_loadu_ps(&C[2 * M + 8]);
-    *C_accum_30 = _mm256_loadu_ps(&C[3 * M]);
-    *C_accum_31 = _mm256_loadu_ps(&C[3 * M + 8]);
-    *C_accum_40 = _mm256_loadu_ps(&C[4 * M]);
-    *C_accum_41 = _mm256_loadu_ps(&C[4 * M + 8]);
-}
-
-inline void load_accum_05(float* C,
-                          __m256* C_accum_00,
-                          __m256* C_accum_01,
-                          __m256* C_accum_10,
-                          __m256* C_accum_11,
-                          __m256* C_accum_20,
-                          __m256* C_accum_21,
-                          __m256* C_accum_30,
-                          __m256* C_accum_31,
-                          __m256* C_accum_40,
-                          __m256* C_accum_41,
-                          __m256* C_accum_50,
-                          __m256* C_accum_51,
-                          int M) {
-    *C_accum_00 = _mm256_loadu_ps(C);
-    *C_accum_01 = _mm256_loadu_ps(&C[8]);
-    *C_accum_10 = _mm256_loadu_ps(&C[M]);
-    *C_accum_11 = _mm256_loadu_ps(&C[M + 8]);
-    *C_accum_20 = _mm256_loadu_ps(&C[2 * M]);
-    *C_accum_21 = _mm256_loadu_ps(&C[2 * M + 8]);
-    *C_accum_30 = _mm256_loadu_ps(&C[3 * M]);
-    *C_accum_31 = _mm256_loadu_ps(&C[3 * M + 8]);
-    *C_accum_40 = _mm256_loadu_ps(&C[4 * M]);
-    *C_accum_41 = _mm256_loadu_ps(&C[4 * M + 8]);
-    *C_accum_50 = _mm256_loadu_ps(&C[5 * M]);
-    *C_accum_51 = _mm256_loadu_ps(&C[5 * M + 8]);
-}
-
-inline void store_accum_00(float* C, __m256* C_accum_00, __m256* C_accum_01, int M) {
-    _mm256_storeu_ps(C, *C_accum_00);
-    _mm256_storeu_ps(&C[8], *C_accum_01);
-}
-
-inline void store_accum_01(float* C,
-                           __m256* C_accum_00,
-                           __m256* C_accum_01,
-                           __m256* C_accum_10,
-                           __m256* C_accum_11,
-                           int M) {
-    _mm256_storeu_ps(C, *C_accum_00);
-    _mm256_storeu_ps(&C[8], *C_accum_01);
-    _mm256_storeu_ps(&C[M], *C_accum_10);
-    _mm256_storeu_ps(&C[M + 8], *C_accum_11);
-}
-
-inline void store_accum_02(float* C,
-                           __m256* C_accum_00,
-                           __m256* C_accum_01,
-                           __m256* C_accum_10,
-                           __m256* C_accum_11,
-                           __m256* C_accum_20,
-                           __m256* C_accum_21,
-                           int M) {
-    _mm256_storeu_ps(C, *C_accum_00);
-    _mm256_storeu_ps(&C[8], *C_accum_01);
-    _mm256_storeu_ps(&C[M], *C_accum_10);
-    _mm256_storeu_ps(&C[M + 8], *C_accum_11);
-    _mm256_storeu_ps(&C[2 * M], *C_accum_20);
-    _mm256_storeu_ps(&C[2 * M + 8], *C_accum_21);
-}
-
-inline void store_accum_03(float* C,
-                           __m256* C_accum_00,
-                           __m256* C_accum_01,
-                           __m256* C_accum_10,
-                           __m256* C_accum_11,
-                           __m256* C_accum_20,
-                           __m256* C_accum_21,
-                           __m256* C_accum_30,
-                           __m256* C_accum_31,
-                           int M) {
-    _mm256_storeu_ps(C, *C_accum_00);
-    _mm256_storeu_ps(&C[8], *C_accum_01);
-    _mm256_storeu_ps(&C[M], *C_accum_10);
-    _mm256_storeu_ps(&C[M + 8], *C_accum_11);
-    _mm256_storeu_ps(&C[2 * M], *C_accum_20);
-    _mm256_storeu_ps(&C[2 * M + 8], *C_accum_21);
-    _mm256_storeu_ps(&C[3 * M], *C_accum_30);
-    _mm256_storeu_ps(&C[3 * M + 8], *C_accum_31);
-}
-
-inline void store_accum_04(float* C,
-                           __m256* C_accum_00,
-                           __m256* C_accum_01,
-                           __m256* C_accum_10,
-                           __m256* C_accum_11,
-                           __m256* C_accum_20,
-                           __m256* C_accum_21,
-                           __m256* C_accum_30,
-                           __m256* C_accum_31,
-                           __m256* C_accum_40,
-                           __m256* C_accum_41,
-                           int M) {
-    _mm256_storeu_ps(C, *C_accum_00);
-    _mm256_storeu_ps(&C[8], *C_accum_01);
-    _mm256_storeu_ps(&C[M], *C_accum_10);
-    _mm256_storeu_ps(&C[M + 8], *C_accum_11);
-    _mm256_storeu_ps(&C[2 * M], *C_accum_20);
-    _mm256_storeu_ps(&C[2 * M + 8], *C_accum_21);
-    _mm256_storeu_ps(&C[3 * M], *C_accum_30);
-    _mm256_storeu_ps(&C[3 * M + 8], *C_accum_31);
-    _mm256_storeu_ps(&C[4 * M], *C_accum_40);
-    _mm256_storeu_ps(&C[4 * M + 8], *C_accum_41);
-}
-
-inline void store_accum_05(float* C,
-                           __m256* C_accum_00,
-                           __m256* C_accum_01,
-                           __m256* C_accum_10,
-                           __m256* C_accum_11,
-                           __m256* C_accum_20,
-                           __m256* C_accum_21,
-                           __m256* C_accum_30,
-                           __m256* C_accum_31,
-                           __m256* C_accum_40,
-                           __m256* C_accum_41,
-                           __m256* C_accum_50,
-                           __m256* C_accum_51,
-                           int M) {
-    _mm256_storeu_ps(C, *C_accum_00);
-    _mm256_storeu_ps(&C[8], *C_accum_01);
-    _mm256_storeu_ps(&C[M], *C_accum_10);
-    _mm256_storeu_ps(&C[M + 8], *C_accum_11);
-    _mm256_storeu_ps(&C[2 * M], *C_accum_20);
-    _mm256_storeu_ps(&C[2 * M + 8], *C_accum_21);
-    _mm256_storeu_ps(&C[3 * M], *C_accum_30);
-    _mm256_storeu_ps(&C[3 * M + 8], *C_accum_31);
-    _mm256_storeu_ps(&C[4 * M], *C_accum_40);
-    _mm256_storeu_ps(&C[4 * M + 8], *C_accum_41);
-    _mm256_storeu_ps(&C[5 * M], *C_accum_50);
-    _mm256_storeu_ps(&C[5 * M + 8], *C_accum_51);
-}
-
-inline void maskstore_accum_00(float* C,
-                               __m256* C_accum_00,
-                               __m256* C_accum_01,
-                               __m256i packed_mask_0,
-                               __m256i packed_mask_1,
-                               int M) {
-    _mm256_maskstore_ps(C, packed_mask_0, *C_accum_00);
-    _mm256_maskstore_ps(&C[8], packed_mask_1, *C_accum_01);
-}
-
-inline void maskstore_accum_01(float* C,
-                               __m256* C_accum_00,
-                               __m256* C_accum_01,
-                               __m256* C_accum_10,
-                               __m256* C_accum_11,
-                               __m256i packed_mask_0,
-                               __m256i packed_mask_1,
-                               int M) {
-    _mm256_maskstore_ps(C, packed_mask_0, *C_accum_00);
-    _mm256_maskstore_ps(&C[8], packed_mask_1, *C_accum_01);
-    _mm256_maskstore_ps(&C[M], packed_mask_0, *C_accum_10);
-    _mm256_maskstore_ps(&C[M + 8], packed_mask_1, *C_accum_11);
-}
-
-inline void maskstore_accum_02(float* C,
-                               __m256* C_accum_00,
-                               __m256* C_accum_01,
-                               __m256* C_accum_10,
-                               __m256* C_accum_11,
-                               __m256* C_accum_20,
-                               __m256* C_accum_21,
-                               __m256i packed_mask_0,
-                               __m256i packed_mask_1,
-                               int M) {
-    _mm256_maskstore_ps(C, packed_mask_0, *C_accum_00);
-    _mm256_maskstore_ps(&C[8], packed_mask_1, *C_accum_01);
-    _mm256_maskstore_ps(&C[M], packed_mask_0, *C_accum_10);
-    _mm256_maskstore_ps(&C[M + 8], packed_mask_1, *C_accum_11);
-    _mm256_maskstore_ps(&C[2 * M], packed_mask_0, *C_accum_20);
-    _mm256_maskstore_ps(&C[2 * M + 8], packed_mask_1, *C_accum_21);
-}
-
-inline void maskstore_accum_03(float* C,
-                               __m256* C_accum_00,
-                               __m256* C_accum_01,
-                               __m256* C_accum_10,
-                               __m256* C_accum_11,
-                               __m256* C_accum_20,
-                               __m256* C_accum_21,
-                               __m256* C_accum_30,
-                               __m256* C_accum_31,
-                               __m256i packed_mask_0,
-                               __m256i packed_mask_1,
-                               int M) {
-    _mm256_maskstore_ps(C, packed_mask_0, *C_accum_00);
-    _mm256_maskstore_ps(&C[8], packed_mask_1, *C_accum_01);
-    _mm256_maskstore_ps(&C[M], packed_mask_0, *C_accum_10);
-    _mm256_maskstore_ps(&C[M + 8], packed_mask_1, *C_accum_11);
-    _mm256_maskstore_ps(&C[2 * M], packed_mask_0, *C_accum_20);
-    _mm256_maskstore_ps(&C[2 * M + 8], packed_mask_1, *C_accum_21);
-    _mm256_maskstore_ps(&C[3 * M], packed_mask_0, *C_accum_30);
-    _mm256_maskstore_ps(&C[3 * M + 8], packed_mask_1, *C_accum_31);
-}
-
-inline void maskstore_accum_04(float* C,
-                               __m256* C_accum_00,
-                               __m256* C_accum_01,
-                               __m256* C_accum_10,
-                               __m256* C_accum_11,
-                               __m256* C_accum_20,
-                               __m256* C_accum_21,
-                               __m256* C_accum_30,
-                               __m256* C_accum_31,
-                               __m256* C_accum_40,
-                               __m256* C_accum_41,
-                               __m256i packed_mask_0,
-                               __m256i packed_mask_1,
-                               int M) {
-    _mm256_maskstore_ps(C, packed_mask_0, *C_accum_00);
-    _mm256_maskstore_ps(&C[8], packed_mask_1, *C_accum_01);
-    _mm256_maskstore_ps(&C[M], packed_mask_0, *C_accum_10);
-    _mm256_maskstore_ps(&C[M + 8], packed_mask_1, *C_accum_11);
-    _mm256_maskstore_ps(&C[2 * M], packed_mask_0, *C_accum_20);
-    _mm256_maskstore_ps(&C[2 * M + 8], packed_mask_1, *C_accum_21);
-    _mm256_maskstore_ps(&C[3 * M], packed_mask_0, *C_accum_30);
-    _mm256_maskstore_ps(&C[3 * M + 8], packed_mask_1, *C_accum_31);
-    _mm256_maskstore_ps(&C[4 * M], packed_mask_0, *C_accum_40);
-    _mm256_maskstore_ps(&C[4 * M + 8], packed_mask_1, *C_accum_41);
-}
-
-inline void maskstore_accum_05(float* C,
-                               __m256* C_accum_00,
-                               __m256* C_accum_01,
-                               __m256* C_accum_10,
-                               __m256* C_accum_11,
-                               __m256* C_accum_20,
-                               __m256* C_accum_21,
-                               __m256* C_accum_30,
-                               __m256* C_accum_31,
-                               __m256* C_accum_40,
-                               __m256* C_accum_41,
-                               __m256* C_accum_50,
-                               __m256* C_accum_51,
-                               __m256i packed_mask_0,
-                               __m256i packed_mask_1,
-                               int M) {
-    _mm256_maskstore_ps(C, packed_mask_0, *C_accum_00);
-    _mm256_maskstore_ps(&C[8], packed_mask_1, *C_accum_01);
-    _mm256_maskstore_ps(&C[M], packed_mask_0, *C_accum_10);
-    _mm256_maskstore_ps(&C[M + 8], packed_mask_1, *C_accum_11);
-    _mm256_maskstore_ps(&C[2 * M], packed_mask_0, *C_accum_20);
-    _mm256_maskstore_ps(&C[2 * M + 8], packed_mask_1, *C_accum_21);
-    _mm256_maskstore_ps(&C[3 * M], packed_mask_0, *C_accum_30);
-    _mm256_maskstore_ps(&C[3 * M + 8], packed_mask_1, *C_accum_31);
-    _mm256_maskstore_ps(&C[4 * M], packed_mask_0, *C_accum_40);
-    _mm256_maskstore_ps(&C[4 * M + 8], packed_mask_1, *C_accum_41);
-    _mm256_maskstore_ps(&C[5 * M], packed_mask_0, *C_accum_50);
-    _mm256_maskstore_ps(&C[5 * M + 8], packed_mask_1, *C_accum_51);
+static inline void kernel_dispatch(const float* restrict A,
+                                   const float* restrict B,
+                                   float* restrict C,
+                                   int mr,
+                                   int nr,
+                                   int kc,
+                                   int M,
+                                   int load_c) {
+    if (__builtin_expect(mr == 16 && nr == 6, 1)) {
+        const size_t ldc = (size_t)M;
+        __m256 c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51;
+        if (load_c) {
+            c00 = _mm256_loadu_ps(C);
+            c01 = _mm256_loadu_ps(C + 8);
+            c10 = _mm256_loadu_ps(C + ldc);
+            c11 = _mm256_loadu_ps(C + ldc + 8);
+            c20 = _mm256_loadu_ps(C + 2 * ldc);
+            c21 = _mm256_loadu_ps(C + 2 * ldc + 8);
+            c30 = _mm256_loadu_ps(C + 3 * ldc);
+            c31 = _mm256_loadu_ps(C + 3 * ldc + 8);
+            c40 = _mm256_loadu_ps(C + 4 * ldc);
+            c41 = _mm256_loadu_ps(C + 4 * ldc + 8);
+            c50 = _mm256_loadu_ps(C + 5 * ldc);
+            c51 = _mm256_loadu_ps(C + 5 * ldc + 8);
+        } else {
+            c00 = _mm256_setzero_ps();
+            c01 = _mm256_setzero_ps();
+            c10 = _mm256_setzero_ps();
+            c11 = _mm256_setzero_ps();
+            c20 = _mm256_setzero_ps();
+            c21 = _mm256_setzero_ps();
+            c30 = _mm256_setzero_ps();
+            c31 = _mm256_setzero_ps();
+            c40 = _mm256_setzero_ps();
+            c41 = _mm256_setzero_ps();
+            c50 = _mm256_setzero_ps();
+            c51 = _mm256_setzero_ps();
+        }
+        fma_loop_16x6(A,
+                      B,
+                      &c00,
+                      &c01,
+                      &c10,
+                      &c11,
+                      &c20,
+                      &c21,
+                      &c30,
+                      &c31,
+                      &c40,
+                      &c41,
+                      &c50,
+                      &c51,
+                      kc);
+        _mm256_storeu_ps(C, c00);
+        _mm256_storeu_ps(C + 8, c01);
+        _mm256_storeu_ps(C + ldc, c10);
+        _mm256_storeu_ps(C + ldc + 8, c11);
+        _mm256_storeu_ps(C + 2 * ldc, c20);
+        _mm256_storeu_ps(C + 2 * ldc + 8, c21);
+        _mm256_storeu_ps(C + 3 * ldc, c30);
+        _mm256_storeu_ps(C + 3 * ldc + 8, c31);
+        _mm256_storeu_ps(C + 4 * ldc, c40);
+        _mm256_storeu_ps(C + 4 * ldc + 8, c41);
+        _mm256_storeu_ps(C + 5 * ldc, c50);
+        _mm256_storeu_ps(C + 5 * ldc + 8, c51);
+        return;
+    }
+    if (mr <= 8) {
+        kernel_8xnr(A, B, C, mr, nr, kc, M, load_c);
+        return;
+    }
+    kernel_hi_edge(A, B, C, mr, nr, kc, M, load_c);
 }
 
 void kernel_16x6_load_accum(float* blockA_packed,
@@ -688,428 +607,7 @@ void kernel_16x6_load_accum(float* blockA_packed,
                             int nr,
                             int kc,
                             int M) {
-    __m256 C_accum_00 = {};
-    __m256 C_accum_01 = {};
-    __m256 C_accum_10 = {};
-    __m256 C_accum_11 = {};
-    __m256 C_accum_20 = {};
-    __m256 C_accum_21 = {};
-    __m256 C_accum_30 = {};
-    __m256 C_accum_31 = {};
-    __m256 C_accum_40 = {};
-    __m256 C_accum_41 = {};
-    __m256 C_accum_50 = {};
-    __m256 C_accum_51 = {};
-
-    __m256 b_packFloat8 = {};
-    __m256 a0_packFloat8 = {};
-    __m256 a1_packFloat8 = {};
-    __m256i packed_mask_0 = {};
-    __m256i packed_mask_1 = {};
-
-    if (mr != 16) {
-        build_masks(&packed_mask_0, &packed_mask_1, mr);
-        switch (nr) {
-        case 1 :
-            maskload_accum_00(C, &C_accum_00, &C_accum_01, packed_mask_0, packed_mask_1, M);
-            fma_loop_00(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_00(C, &C_accum_00, &C_accum_01, packed_mask_0, packed_mask_1, M);
-            break;
-        case 2 :
-            maskload_accum_01(C,
-                              &C_accum_00,
-                              &C_accum_01,
-                              &C_accum_10,
-                              &C_accum_11,
-                              packed_mask_0,
-                              packed_mask_1,
-                              M);
-            fma_loop_01(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_01(C,
-                               &C_accum_00,
-                               &C_accum_01,
-                               &C_accum_10,
-                               &C_accum_11,
-                               packed_mask_0,
-                               packed_mask_1,
-                               M);
-            break;
-        case 3 :
-            maskload_accum_02(C,
-                              &C_accum_00,
-                              &C_accum_01,
-                              &C_accum_10,
-                              &C_accum_11,
-                              &C_accum_20,
-                              &C_accum_21,
-                              packed_mask_0,
-                              packed_mask_1,
-                              M);
-            fma_loop_02(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_02(C,
-                               &C_accum_00,
-                               &C_accum_01,
-                               &C_accum_10,
-                               &C_accum_11,
-                               &C_accum_20,
-                               &C_accum_21,
-                               packed_mask_0,
-                               packed_mask_1,
-                               M);
-            break;
-        case 4 :
-            maskload_accum_03(C,
-                              &C_accum_00,
-                              &C_accum_01,
-                              &C_accum_10,
-                              &C_accum_11,
-                              &C_accum_20,
-                              &C_accum_21,
-                              &C_accum_30,
-                              &C_accum_31,
-                              packed_mask_0,
-                              packed_mask_1,
-                              M);
-            fma_loop_03(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_03(C,
-                               &C_accum_00,
-                               &C_accum_01,
-                               &C_accum_10,
-                               &C_accum_11,
-                               &C_accum_20,
-                               &C_accum_21,
-                               &C_accum_30,
-                               &C_accum_31,
-                               packed_mask_0,
-                               packed_mask_1,
-                               M);
-            break;
-        case 5 :
-            maskload_accum_04(C,
-                              &C_accum_00,
-                              &C_accum_01,
-                              &C_accum_10,
-                              &C_accum_11,
-                              &C_accum_20,
-                              &C_accum_21,
-                              &C_accum_30,
-                              &C_accum_31,
-                              &C_accum_40,
-                              &C_accum_41,
-                              packed_mask_0,
-                              packed_mask_1,
-                              M);
-            fma_loop_04(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &C_accum_40,
-                        &C_accum_41,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_04(C,
-                               &C_accum_00,
-                               &C_accum_01,
-                               &C_accum_10,
-                               &C_accum_11,
-                               &C_accum_20,
-                               &C_accum_21,
-                               &C_accum_30,
-                               &C_accum_31,
-                               &C_accum_40,
-                               &C_accum_41,
-                               packed_mask_0,
-                               packed_mask_1,
-                               M);
-            break;
-        case 6 :
-            maskload_accum_05(C,
-                              &C_accum_00,
-                              &C_accum_01,
-                              &C_accum_10,
-                              &C_accum_11,
-                              &C_accum_20,
-                              &C_accum_21,
-                              &C_accum_30,
-                              &C_accum_31,
-                              &C_accum_40,
-                              &C_accum_41,
-                              &C_accum_50,
-                              &C_accum_51,
-                              packed_mask_0,
-                              packed_mask_1,
-                              M);
-            fma_loop_05(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &C_accum_40,
-                        &C_accum_41,
-                        &C_accum_50,
-                        &C_accum_51,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_05(C,
-                               &C_accum_00,
-                               &C_accum_01,
-                               &C_accum_10,
-                               &C_accum_11,
-                               &C_accum_20,
-                               &C_accum_21,
-                               &C_accum_30,
-                               &C_accum_31,
-                               &C_accum_40,
-                               &C_accum_41,
-                               &C_accum_50,
-                               &C_accum_51,
-                               packed_mask_0,
-                               packed_mask_1,
-                               M);
-            break;
-        }
-    } else {
-        switch (nr) {
-        case 1 :
-            load_accum_00(C, &C_accum_00, &C_accum_01, M);
-            fma_loop_00(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_00(C, &C_accum_00, &C_accum_01, M);
-            break;
-        case 2 :
-            load_accum_01(C, &C_accum_00, &C_accum_01, &C_accum_10, &C_accum_11, M);
-            fma_loop_01(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_01(C, &C_accum_00, &C_accum_01, &C_accum_10, &C_accum_11, M);
-            break;
-        case 3 :
-            load_accum_02(C,
-                          &C_accum_00,
-                          &C_accum_01,
-                          &C_accum_10,
-                          &C_accum_11,
-                          &C_accum_20,
-                          &C_accum_21,
-                          M);
-            fma_loop_02(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_02(C,
-                           &C_accum_00,
-                           &C_accum_01,
-                           &C_accum_10,
-                           &C_accum_11,
-                           &C_accum_20,
-                           &C_accum_21,
-                           M);
-            break;
-        case 4 :
-            load_accum_03(C,
-                          &C_accum_00,
-                          &C_accum_01,
-                          &C_accum_10,
-                          &C_accum_11,
-                          &C_accum_20,
-                          &C_accum_21,
-                          &C_accum_30,
-                          &C_accum_31,
-                          M);
-            fma_loop_03(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_03(C,
-                           &C_accum_00,
-                           &C_accum_01,
-                           &C_accum_10,
-                           &C_accum_11,
-                           &C_accum_20,
-                           &C_accum_21,
-                           &C_accum_30,
-                           &C_accum_31,
-                           M);
-            break;
-        case 5 :
-            load_accum_04(C,
-                          &C_accum_00,
-                          &C_accum_01,
-                          &C_accum_10,
-                          &C_accum_11,
-                          &C_accum_20,
-                          &C_accum_21,
-                          &C_accum_30,
-                          &C_accum_31,
-                          &C_accum_40,
-                          &C_accum_41,
-                          M);
-            fma_loop_04(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &C_accum_40,
-                        &C_accum_41,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_04(C,
-                           &C_accum_00,
-                           &C_accum_01,
-                           &C_accum_10,
-                           &C_accum_11,
-                           &C_accum_20,
-                           &C_accum_21,
-                           &C_accum_30,
-                           &C_accum_31,
-                           &C_accum_40,
-                           &C_accum_41,
-                           M);
-
-            break;
-        case 6 :
-            load_accum_05(C,
-                          &C_accum_00,
-                          &C_accum_01,
-                          &C_accum_10,
-                          &C_accum_11,
-                          &C_accum_20,
-                          &C_accum_21,
-                          &C_accum_30,
-                          &C_accum_31,
-                          &C_accum_40,
-                          &C_accum_41,
-                          &C_accum_50,
-                          &C_accum_51,
-                          M);
-            fma_loop_05(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &C_accum_40,
-                        &C_accum_41,
-                        &C_accum_50,
-                        &C_accum_51,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_05(C,
-                           &C_accum_00,
-                           &C_accum_01,
-                           &C_accum_10,
-                           &C_accum_11,
-                           &C_accum_20,
-                           &C_accum_21,
-                           &C_accum_30,
-                           &C_accum_31,
-                           &C_accum_40,
-                           &C_accum_41,
-                           &C_accum_50,
-                           &C_accum_51,
-                           M);
-            break;
-        }
-    }
+    kernel_dispatch(blockA_packed, blockB_packed, C, mr, nr, kc, M, 1);
 }
 
 void kernel_16x6_zero_init_accum(float* blockA_packed,
@@ -1119,319 +617,5 @@ void kernel_16x6_zero_init_accum(float* blockA_packed,
                                  int nr,
                                  int kc,
                                  int M) {
-    __m256 C_accum_00 = {};
-    __m256 C_accum_01 = {};
-    __m256 C_accum_10 = {};
-    __m256 C_accum_11 = {};
-    __m256 C_accum_20 = {};
-    __m256 C_accum_21 = {};
-    __m256 C_accum_30 = {};
-    __m256 C_accum_31 = {};
-    __m256 C_accum_40 = {};
-    __m256 C_accum_41 = {};
-    __m256 C_accum_50 = {};
-    __m256 C_accum_51 = {};
-
-    __m256 b_packFloat8 = {};
-    __m256 a0_packFloat8 = {};
-    __m256 a1_packFloat8 = {};
-    __m256i packed_mask_0 = {};
-    __m256i packed_mask_1 = {};
-
-    if (mr != 16) {
-        build_masks(&packed_mask_0, &packed_mask_1, mr);
-        switch (nr) {
-        case 1 :
-            fma_loop_00(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_00(C, &C_accum_00, &C_accum_01, packed_mask_0, packed_mask_1, M);
-            break;
-        case 2 :
-            fma_loop_01(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_01(C,
-                               &C_accum_00,
-                               &C_accum_01,
-                               &C_accum_10,
-                               &C_accum_11,
-                               packed_mask_0,
-                               packed_mask_1,
-                               M);
-            break;
-        case 3 :
-            fma_loop_02(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_02(C,
-                               &C_accum_00,
-                               &C_accum_01,
-                               &C_accum_10,
-                               &C_accum_11,
-                               &C_accum_20,
-                               &C_accum_21,
-                               packed_mask_0,
-                               packed_mask_1,
-                               M);
-            break;
-        case 4 :
-            fma_loop_03(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_03(C,
-                               &C_accum_00,
-                               &C_accum_01,
-                               &C_accum_10,
-                               &C_accum_11,
-                               &C_accum_20,
-                               &C_accum_21,
-                               &C_accum_30,
-                               &C_accum_31,
-                               packed_mask_0,
-                               packed_mask_1,
-                               M);
-            break;
-        case 5 :
-            fma_loop_04(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &C_accum_40,
-                        &C_accum_41,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_04(C,
-                               &C_accum_00,
-                               &C_accum_01,
-                               &C_accum_10,
-                               &C_accum_11,
-                               &C_accum_20,
-                               &C_accum_21,
-                               &C_accum_30,
-                               &C_accum_31,
-                               &C_accum_40,
-                               &C_accum_41,
-                               packed_mask_0,
-                               packed_mask_1,
-                               M);
-            break;
-        case 6 :
-            fma_loop_05(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &C_accum_40,
-                        &C_accum_41,
-                        &C_accum_50,
-                        &C_accum_51,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            maskstore_accum_05(C,
-                               &C_accum_00,
-                               &C_accum_01,
-                               &C_accum_10,
-                               &C_accum_11,
-                               &C_accum_20,
-                               &C_accum_21,
-                               &C_accum_30,
-                               &C_accum_31,
-                               &C_accum_40,
-                               &C_accum_41,
-                               &C_accum_50,
-                               &C_accum_51,
-                               packed_mask_0,
-                               packed_mask_1,
-                               M);
-            break;
-        }
-    } else {
-        switch (nr) {
-        case 1 :
-            fma_loop_00(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_00(C, &C_accum_00, &C_accum_01, M);
-            break;
-        case 2 :
-            fma_loop_01(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_01(C, &C_accum_00, &C_accum_01, &C_accum_10, &C_accum_11, M);
-            break;
-        case 3 :
-            fma_loop_02(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_02(C,
-                           &C_accum_00,
-                           &C_accum_01,
-                           &C_accum_10,
-                           &C_accum_11,
-                           &C_accum_20,
-                           &C_accum_21,
-                           M);
-            break;
-        case 4 :
-            fma_loop_03(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_03(C,
-                           &C_accum_00,
-                           &C_accum_01,
-                           &C_accum_10,
-                           &C_accum_11,
-                           &C_accum_20,
-                           &C_accum_21,
-                           &C_accum_30,
-                           &C_accum_31,
-                           M);
-            break;
-        case 5 :
-            fma_loop_04(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &C_accum_40,
-                        &C_accum_41,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_04(C,
-                           &C_accum_00,
-                           &C_accum_01,
-                           &C_accum_10,
-                           &C_accum_11,
-                           &C_accum_20,
-                           &C_accum_21,
-                           &C_accum_30,
-                           &C_accum_31,
-                           &C_accum_40,
-                           &C_accum_41,
-                           M);
-
-            break;
-        case 6 :
-            fma_loop_05(blockA_packed,
-                        blockB_packed,
-                        &C_accum_00,
-                        &C_accum_01,
-                        &C_accum_10,
-                        &C_accum_11,
-                        &C_accum_20,
-                        &C_accum_21,
-                        &C_accum_30,
-                        &C_accum_31,
-                        &C_accum_40,
-                        &C_accum_41,
-                        &C_accum_50,
-                        &C_accum_51,
-                        &a0_packFloat8,
-                        &a1_packFloat8,
-                        &b_packFloat8,
-                        kc);
-            store_accum_05(C,
-                           &C_accum_00,
-                           &C_accum_01,
-                           &C_accum_10,
-                           &C_accum_11,
-                           &C_accum_20,
-                           &C_accum_21,
-                           &C_accum_30,
-                           &C_accum_31,
-                           &C_accum_40,
-                           &C_accum_41,
-                           &C_accum_50,
-                           &C_accum_51,
-                           M);
-            break;
-        }
-    }
+    kernel_dispatch(blockA_packed, blockB_packed, C, mr, nr, kc, M, 0);
 }
